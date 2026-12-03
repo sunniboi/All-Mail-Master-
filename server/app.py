@@ -630,6 +630,25 @@ def create_draft(args):
     nachricht.set_content(text or _html_zu_text(html_text or ""))
     if html_text:
         nachricht.add_alternative(html_text, subtype="html")
+    # Anhänge: Liste von {"name": "...", "inhalt": "<base64>", "typ": "application/pdf" (optional)}
+    anhaenge = args.get("anhaenge") or []
+    if not isinstance(anhaenge, list):
+        raise ValueError("anhaenge muss eine Liste sein.")
+    gesamt = 0
+    for anhang in anhaenge:
+        anhang = anhang or {}
+        name = str(anhang.get("name") or "anhang").strip() or "anhang"
+        try:
+            daten = base64.b64decode(str(anhang.get("inhalt") or ""), validate=True)
+        except ValueError:
+            raise ValueError(f"Anhang '{name}' ist kein gültiges Base64.")
+        gesamt += len(daten)
+        if gesamt > 20 * 1024 * 1024:
+            raise ValueError("Die Anhänge sind zusammen größer als 20 MB.")
+        typ = str(anhang.get("typ") or "application/octet-stream")
+        haupt, _, unter = typ.partition("/")
+        nachricht.add_attachment(daten, maintype=haupt or "application", subtype=unter or "octet-stream",
+                                 filename=name)
     with _sitzung(konto) as imap:
         liste = _ordnerliste(imap, konto, neu=True)
         ordner = _mit_flag(liste, "\\Drafts")
@@ -707,10 +726,15 @@ WERKZEUGE = {
     },
     "create_draft": {
         "beschreibung": ("Legt einen Entwurf im Entwürfe-Ordner des Kontos ab. Es wird nichts gesendet. "
-                         "'to' ist optional. 'html' ist optional."),
+                         "'to' ist optional. 'html' ist optional. 'anhaenge' ist optional: Liste von "
+                         "{name, inhalt (Base64), typ (MIME, z. B. application/pdf)}."),
         "schema": {"type": "object", "properties": {"account": {"type": "string"}, "to": {"type": "string"},
                    "subject": {"type": "string"}, "body": {"type": "string"},
-                   "html": {"type": "string", "description": "Optional: HTML-Fassung"}},
+                   "html": {"type": "string", "description": "Optional: HTML-Fassung"},
+                   "anhaenge": {"type": "array", "description": "Optional: Anhänge als Base64",
+                                "items": {"type": "object", "properties": {
+                                    "name": {"type": "string"}, "inhalt": {"type": "string"},
+                                    "typ": {"type": "string"}}, "required": ["name", "inhalt"]}}},
                    "required": ["account", "subject", "body"]},
         "funktion": create_draft,
     },
