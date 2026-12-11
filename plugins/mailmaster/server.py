@@ -2,7 +2,7 @@
 """MCP-Server (stdio) zum Lesen von IMAP-Postfächern. Nur Standardbibliothek.
 
 Konfiguration wird mit setup.py erstellt: ~/.config/mail-reader/accounts.json
-(Konten) und ~/.config/mail-reader/passwords.json (Passwörter, nur für den Nutzer lesbar).
+(Konten) und den Schlüsselbund bzw. systemd-Anmeldedaten (Passwörter, nie im Klartext).
 """
 
 import email
@@ -108,6 +108,12 @@ ANHANG_VERWEIS = re.compile(
 
 
 def send_mail(args):
+    # Vor allem anderen: Anhänge gehen über send_mail nie raus, auch nicht, wenn das Konto fehlt.
+    if args.get("anhaenge"):
+        raise ValueError("Anhänge kann send_mail nicht senden. Bitte einen Entwurf mit create_draft anlegen "
+                         "und ihn selbst absenden. Nichts wurde gesendet.")
+    if ANHANG_VERWEIS.search(args.get("body", "") or ""):
+        raise ValueError("Der Text verweist auf Anhänge, die nicht mitgeschickt werden. Nicht gesendet.")
     konten_gefunden = konto_wählen(args.get("account"))
     if len(konten_gefunden) != 1:
         raise ValueError("Bitte genau ein Absenderkonto angeben (Adresse oder Label).")
@@ -127,19 +133,8 @@ def send_mail(args):
     nachricht["To"] = empfaenger
     nachricht["Subject"] = betreff
     nachricht.set_content(text)
-    # Anhänge müssen mit, sonst wird NICHT gesendet (kein stiller Versand ohne Belege)
-    anhaenge = args.get("anhaenge") or []
-    if not isinstance(anhaenge, list):
-        raise ValueError("anhaenge muss eine Liste von Dateipfaden sein.")
-    import mimetypes
-    for pfad_text in anhaenge:
-        datei = _anhang_lesen(pfad_text)
-        typ, _ = mimetypes.guess_type(str(datei))
-        haupt, _, unter = (typ or "application/octet-stream").partition("/")
-        nachricht.add_attachment(datei.read_bytes(), maintype=haupt, subtype=unter or "octet-stream",
-                                 filename=datei.name)
-    if ANHANG_VERWEIS.search(text or "") and not anhaenge:
-        raise ValueError("Der Text verweist auf Anhänge, aber es ist keiner angegeben. Nicht gesendet.")
+    # Anhänge werden über send_mail NIE mitgeschickt. Sie gehen nur in Entwürfe (create_draft),
+    # damit der Nutzer sie vor dem Absenden selbst prüft.
 
     passwort = passwort_lesen(konto["user"])
     if not passwort:
@@ -224,7 +219,7 @@ def read_mail(args):
         imap.logout()
 
 
-FREIGEGEBENE_ORDNER = [Path.home() / "Dokumente", Path.home() / "Downloads"]
+FREIGEGEBENE_ORDNER = [Path.home() / "Dokumente" / "AMM-Freigabe"]  # nur dieser Ordner, bis die Freigabe steht
 ANHANG_MAX = 20 * 1024 * 1024
 
 
@@ -303,7 +298,7 @@ def create_draft(args):
 WERKZEUGE = {
     "create_draft": {
         "beschreibung": ("Legt einen Entwurf mit Anhängen ab. Es wird NICHTS gesendet. Anhänge sind lokale "
-                         "Dateipfade, nur in freigegebenen Ordnern (Dokumente, Downloads). Vor dem Absenden "
+                         "Dateipfade, nur im Ordner Dokumente/AMM-Freigabe. Vor dem Absenden "
                          "dem Nutzer Anhangliste und Inhalt zeigen."),
         "schema": {"type": "object", "properties": {
             "account": {"type": "string", "description": "Konto (Adresse oder Label)"},
@@ -336,8 +331,6 @@ WERKZEUGE = {
                 "to": {"type": "string", "description": "Empfänger-Adresse"},
                 "subject": {"type": "string", "description": "Betreff"},
                 "body": {"type": "string", "description": "Text der Mail"},
-                "anhaenge": {"type": "array", "items": {"type": "string"},
-                             "description": "Dateipfade in freigegebenen Ordnern (Dokumente, Downloads)"},
             },
             "required": ["account", "to", "subject", "body"],
         },

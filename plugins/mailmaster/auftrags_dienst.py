@@ -38,15 +38,32 @@ def signatur(key, ts, nonce, körper):
 
 
 def verbraucht_lesen():
-    if ZUSTAND.exists():
-        return set(json.loads(ZUSTAND.read_text(encoding="utf-8")))
-    return set()
+    """Nonce -> Zeitstempel des Auftrags. Alte Dateien (nur Liste) werden als jetzt gemerkt."""
+    if not ZUSTAND.exists():
+        return {}
+    daten = json.loads(ZUSTAND.read_text(encoding="utf-8"))
+    if isinstance(daten, list):
+        return {n: time.time() for n in daten}
+    return {n: float(t) for n, t in daten.items()}
 
 
-def verbraucht_merken(nonces):
+def verbraucht_merken(daten):
     ZUSTAND.parent.mkdir(parents=True, exist_ok=True)
-    # Nur die letzten 500 behalten, mehr braucht es bei 120 Sekunden Gültigkeit nicht
-    ZUSTAND.write_text(json.dumps(sorted(nonces)[-500:]), encoding="utf-8")
+    ZUSTAND.write_text(json.dumps(daten), encoding="utf-8")
+
+
+def nonce_verbrauchen(nonce, ts):
+    """Merkt die Nonce, bevor der Auftrag läuft. Gibt False, wenn sie schon verbraucht ist.
+    Entfernt nur Einträge, deren Auftrag außerhalb des Zeitfensters liegt, nie nach Reihenfolge."""
+    daten = verbraucht_lesen()
+    jetzt = time.time()
+    daten = {n: t for n, t in daten.items() if jetzt - t <= 2 * ZEITFENSTER}
+    if nonce in daten:
+        verbraucht_merken(daten)
+        return False
+    daten[nonce] = float(ts)
+    verbraucht_merken(daten)
+    return True
 
 
 def pruefe(auftrag_text, ts, nonce, sig, key, jetzt=None):
@@ -89,17 +106,12 @@ def verarbeite(auftrag_text, ts, nonce, sig):
         auftrag = pruefe(auftrag_text, ts, nonce, sig, key)
     except ValueError as fehler:
         return False, f"Abgelehnt: {fehler}"
+    if not nonce_verbrauchen(nonce, ts):
+        return False, "Abgelehnt: Auftrag wurde schon ausgeführt (Wiederholung)."
     try:
-        meldung = fuehre_aus(auftrag)
+        return True, fuehre_aus(auftrag)
     except Exception as fehler:
-        meldung = f"Fehler: {fehler}"
-        ok = False
-    else:
-        ok = True
-    verbraucht = verbraucht_lesen()
-    verbraucht.add(nonce)
-    verbraucht_merken(verbraucht)
-    return ok, meldung
+        return False, f"Fehler: {fehler}"
 
 
 def abfragen(basis_url):

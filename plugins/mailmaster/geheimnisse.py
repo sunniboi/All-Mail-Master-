@@ -1,16 +1,28 @@
-"""Passwörter im Schlüsselbund des Systems. Alte Klartext-Datei wird beim Lesen übernommen und gelöscht."""
+"""Passwörter und Schlüssel. Es gibt keine Klartextdatei mehr.
 
-import json
+Woher die Werte kommen, in dieser Reihenfolge:
+1. systemd-Anmeldedaten (CREDENTIALS_DIRECTORY): Für den Dienst auf dem Server. Die Werte sind
+   verschlüsselt an diesen Rechner gebunden (systemd-creds) und liegen nur zur Laufzeit im Speicher.
+2. Schlüsselbund des Systems (keyring): Für die Einrichtung am Desktop.
+Ohne eines von beiden wird nichts gelesen und nichts gespeichert.
+"""
+
+import hashlib
+import os
 import subprocess
 import sys
 from pathlib import Path
 
 DIENST = "mailmaster"
-ALTE_DATEI = Path.home() / ".config/mail-reader/passwords.json"
 LIBS = Path.home() / ".local/share/mailmaster/libs"
 
 if LIBS.exists() and str(LIBS) not in sys.path:
     sys.path.insert(0, str(LIBS))
+
+
+def cred_name(adresse):
+    """Name der Anmeldedatei für ein Konto. Die Adresse selbst steht nicht im Dateinamen."""
+    return "mm-" + hashlib.sha256(adresse.encode("utf-8")).hexdigest()[:20]
 
 
 def keyring_verfügbar():
@@ -33,47 +45,33 @@ def keyring_installieren():
     return keyring_verfügbar()
 
 
-def _alte_datei_übernehmen(adresse):
-    if not ALTE_DATEI.exists() or not keyring_verfügbar():
+def _aus_anmeldedaten(name):
+    verzeichnis = os.environ.get("CREDENTIALS_DIRECTORY")
+    if not verzeichnis:
         return None
-    daten = json.loads(ALTE_DATEI.read_text(encoding="utf-8"))
-    if adresse not in daten:
-        return None
-    import keyring
-    keyring.set_password(DIENST, adresse, daten.pop(adresse))
-    if daten:
-        ALTE_DATEI.write_text(json.dumps(daten, indent=2, ensure_ascii=False), encoding="utf-8")
-    else:
-        ALTE_DATEI.unlink()
-    return keyring.get_password(DIENST, adresse)
+    datei = Path(verzeichnis) / name
+    return datei.read_text(encoding="utf-8").strip() if datei.is_file() else None
 
 
 def passwort_lesen(adresse):
+    """Gibt das Passwort zurück oder None. Nie aus einer Klartextdatei."""
+    gefunden = _aus_anmeldedaten(cred_name(adresse))
+    if gefunden:
+        return gefunden
     if keyring_verfügbar():
         import keyring
-        gespeichert = keyring.get_password(DIENST, adresse)
-        if gespeichert:
-            return gespeichert
-        return _alte_datei_übernehmen(adresse)
-    if ALTE_DATEI.exists():
-        return json.loads(ALTE_DATEI.read_text(encoding="utf-8")).get(adresse)
+        return keyring.get_password(DIENST, adresse)
     return None
 
 
 def passwort_speichern(adresse, passwort):
+    if not keyring_verfügbar():
+        raise RuntimeError("Kein Schlüsselbund vorhanden. Passwörter werden aus Sicherheitsgründen nicht gespeichert.")
     import keyring
     keyring.set_password(DIENST, adresse, passwort)
 
 
 def passwort_löschen(adresse):
-    if ALTE_DATEI.exists():
-        daten = json.loads(ALTE_DATEI.read_text(encoding="utf-8"))
-        if adresse in daten:
-            daten.pop(adresse)
-            if daten:
-                ALTE_DATEI.write_text(json.dumps(daten, indent=2, ensure_ascii=False), encoding="utf-8")
-            else:
-                ALTE_DATEI.unlink()
     if keyring_verfügbar():
         import keyring
         from keyring.errors import PasswordDeleteError

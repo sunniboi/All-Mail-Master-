@@ -31,7 +31,7 @@ from urllib.parse import urlparse
 TOKEN = os.environ.get("MAILMASTER_TOKEN", "")
 AUFTRAG_KEY = os.environ.get("AUFTRAG_KEY", "").encode()
 AUFTRAEGE = []  # wartende Aufträge für den PC (nur im Speicher)
-AUFTRAG_NONCES = set()  # schon abgeholte Abfrage-Nonces
+AUFTRAG_NONCES = {}  # abgeholte Abfrage-Nonces mit Zeitpunkt
 AUFTRAG_LOCK = threading.Lock()
 AUFTRAG_OFFEN = {}  # Nonce -> {"abgeholt": Event, "fertig": Event, "ergebnis": dict}
 ABHOL_WARTEZEIT = 45  # Sekunden, der PC fragt alle 20 Sekunden nach
@@ -765,10 +765,7 @@ WERKZEUGE = {
             "anhaenge": {"type": "array", "items": {"type": "string"},
                          "description": "Dateipfade auf dem PC"}},
             "required": ["account", "subject", "body", "anhaenge"]},
-        "funktion": lambda args: auftrag_einreihen({
-            "typ": "entwurf", "account": _einzelkonto(args)["user"], "to": args.get("to", ""),
-            "subject": args.get("subject", ""), "body": args.get("body", ""),
-            "anhaenge": list(args.get("anhaenge") or [])}),
+        "funktion": lambda args: _create_draft_pc(args),
     },
     "search_all_folders": {
         "beschreibung": "Sucht in allen Ordnern eines Kontos auf einmal und zeigt den Ordnernamen je Treffer.",
@@ -881,6 +878,20 @@ def _auftrag_signatur(ts, nonce, körper):
     return hmac.new(AUFTRAG_KEY, f"{ts}.{nonce}.{körper}".encode(), hashlib.sha256).hexdigest()
 
 
+def _create_draft_pc(args):
+    """Anhänge vom PC: Adresse wird hier geprüft, bevor überhaupt ein Auftrag entsteht."""
+    an = (args.get("to") or "").strip()
+    if an and not _gültige_adresse(an):
+        raise ValueError("Empfänger ist keine gültige E-Mail-Adresse.")
+    anhaenge = args.get("anhaenge") or []
+    if not isinstance(anhaenge, list) or len(anhaenge) > 10:
+        raise ValueError("anhaenge: höchstens 10 Dateipfade als Liste.")
+    return auftrag_einreihen({
+        "typ": "entwurf", "account": _einzelkonto(args)["user"], "to": an,
+        "subject": args.get("subject", ""), "body": args.get("body", ""),
+        "anhaenge": [str(p) for p in anhaenge]})
+
+
 def auftrag_einreihen(auftrag):
     """Legt einen Auftrag für den PC ab, wartet auf die Antwort und meldet nur, was wirklich passiert ist."""
     if not AUFTRAG_KEY:
@@ -947,11 +958,12 @@ def auftrag_abholen(ts, nonce, sig):
     if not hmac.compare_digest(_auftrag_signatur(ts, nonce, ""), sig or ""):
         return None
     with AUFTRAG_LOCK:
+        jetzt = time.time()
+        for alt in [n for n, t in AUFTRAG_NONCES.items() if jetzt - t > 240]:
+            del AUFTRAG_NONCES[alt]  # außerhalb des 120-Sekunden-Fensters ist eine Wiederholung ohnehin abgelehnt
         if nonce in AUFTRAG_NONCES:
             return None
-        AUFTRAG_NONCES.add(nonce)
-        if len(AUFTRAG_NONCES) > 5000:
-            AUFTRAG_NONCES.clear()
+        AUFTRAG_NONCES[nonce] = jetzt
         if not AUFTRAEGE:
             return None
         eintrag = AUFTRAEGE.pop(0)
