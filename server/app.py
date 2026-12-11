@@ -857,7 +857,7 @@ def verarbeite(anfrage):
     if methode == "initialize":
         return antwort(id_, {"protocolVersion": anfrage.get("params", {}).get("protocolVersion", PROTOKOLL),
                              "capabilities": {"tools": {}},
-                             "serverInfo": {"name": "mailmaster", "version": "1.2.0"}})
+                             "serverInfo": {"name": "All Mail Master", "version": "1.2.0"}})
     if methode == "tools/list":
         return antwort(id_, {"tools": [{"name": n, "description": w["beschreibung"], "inputSchema": w["schema"]}
                                        for n, w in WERKZEUGE.items()]})
