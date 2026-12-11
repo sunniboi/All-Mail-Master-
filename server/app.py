@@ -29,6 +29,13 @@ from html.parser import HTMLParser
 from urllib.parse import urlparse
 
 TOKEN = os.environ.get("MAILMASTER_TOKEN", "")
+AUFTRAG_KEY = os.environ.get("AUFTRAG_KEY", "").encode()
+AUFTRAEGE = []  # wartende Aufträge für den PC (nur im Speicher)
+AUFTRAG_NONCES = set()  # schon abgeholte Abfrage-Nonces
+AUFTRAG_LOCK = threading.Lock()
+AUFTRAG_OFFEN = {}  # Nonce -> {"abgeholt": Event, "fertig": Event, "ergebnis": dict}
+ABHOL_WARTEZEIT = 45  # Sekunden, der PC fragt alle 20 Sekunden nach
+ERGEBNIS_WARTEZEIT = 45
 KONTEN = json.loads(os.environ.get("MAILMASTER_ACCOUNTS", "[]"))
 PROTOKOLL = "2025-06-18"
 ORDNER_CACHE_SEKUNDEN = 300
@@ -334,6 +341,12 @@ def _gültige_adresse(adresse):
     return bool(name == "" and reine_adresse == adresse and re.fullmatch(r"[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+", adresse))
 
 
+# Ganze Wörter und Wendungen, damit "Geldanlage" oder "Kläranlage" nicht blockieren
+ANHANG_VERWEIS = re.compile(
+    r"\b(anbei|beiliegend\w*|beigef[üu]gt\w*|angeh[äa]ngt\w*|beilage|(?:im|siehe|als) anhang|"
+    r"(?:in der|als|siehe) anlage)\b", re.IGNORECASE)
+
+
 def _senden_oder_anfragen(konto, an, betreff, text, html_text=None, kopf=None, zusatz=""):
     if not _gültige_adresse(an):
         raise ValueError("Empfänger ist keine gültige E-Mail-Adresse.")
@@ -343,6 +356,10 @@ def _senden_oder_anfragen(konto, an, betreff, text, html_text=None, kopf=None, z
         raise ValueError("Der Text der Mail ist leer.")
     if html_text and not text:
         text = _html_zu_text(html_text)
+    # Gilt für Senden UND Antworten: Von hier gehen keine Dateien mit.
+    if ANHANG_VERWEIS.search(text) or (html_text and ANHANG_VERWEIS.search(_html_zu_text(html_text))):
+        raise ValueError("Der Text verweist auf Anhänge. Diese Stelle kann keine Anhänge senden, deshalb wurde "
+                         "nichts gesendet. Bitte den Entwurf mit Anhängen über den PC anlegen und dort absenden.")
     if os.environ.get("MAILMASTER_CHAT_FREIGABE") != "1":
         raise ValueError("Senden ist nicht freigeschaltet. Der Betreiber muss MAILMASTER_CHAT_FREIGABE=1 "
                          "setzen.")
@@ -738,6 +755,21 @@ WERKZEUGE = {
                    "required": ["account", "subject", "body"]},
         "funktion": create_draft,
     },
+    "create_draft_pc": {
+        "beschreibung": ("Legt einen Entwurf mit Anhängen an, die auf dem PC des Nutzers liegen. Es wird NICHTS "
+                         "gesendet. Anhänge sind Dateipfade auf dem PC (nur freigegebene Ordner). Der PC legt den "
+                         "Entwurf an und meldet das Ergebnis zurück. Danach dem Nutzer Anhangliste zeigen."),
+        "schema": {"type": "object", "properties": {
+            "account": {"type": "string", "description": "Konto (Adresse oder Label)"},
+            "to": {"type": "string"}, "subject": {"type": "string"}, "body": {"type": "string"},
+            "anhaenge": {"type": "array", "items": {"type": "string"},
+                         "description": "Dateipfade auf dem PC"}},
+            "required": ["account", "subject", "body", "anhaenge"]},
+        "funktion": lambda args: auftrag_einreihen({
+            "typ": "entwurf", "account": _einzelkonto(args)["user"], "to": args.get("to", ""),
+            "subject": args.get("subject", ""), "body": args.get("body", ""),
+            "anhaenge": list(args.get("anhaenge") or [])}),
+    },
     "search_all_folders": {
         "beschreibung": "Sucht in allen Ordnern eines Kontos auf einmal und zeigt den Ordnernamen je Treffer.",
         "schema": {"type": "object", "properties": {"account": {"type": "string"}, "search": {"type": "string"},
@@ -844,6 +876,91 @@ def verarbeite(anfrage):
     return antwort(id_, fehler=f"Unbekannte Methode: {methode}")
 
 
+def _auftrag_signatur(ts, nonce, körper):
+    import hashlib
+    return hmac.new(AUFTRAG_KEY, f"{ts}.{nonce}.{körper}".encode(), hashlib.sha256).hexdigest()
+
+
+def auftrag_einreihen(auftrag):
+    """Legt einen Auftrag für den PC ab, wartet auf die Antwort und meldet nur, was wirklich passiert ist."""
+    if not AUFTRAG_KEY:
+        raise ValueError("Auftragsweg ist nicht eingerichtet (AUFTRAG_KEY fehlt).")
+    körper = json.dumps(auftrag, ensure_ascii=False, sort_keys=True)
+    ts = str(int(time.time()))
+    nonce = os.urandom(16).hex()
+    eintrag = {"auftrag": körper, "zeit": ts, "nonce": nonce, "signatur": _auftrag_signatur(ts, nonce, körper)}
+    stand = {"abgeholt": threading.Event(), "fertig": threading.Event(), "ergebnis": None}
+    with AUFTRAG_LOCK:
+        AUFTRAG_OFFEN[nonce] = stand
+        AUFTRAEGE.append(eintrag)
+    try:
+        if not stand["abgeholt"].wait(ABHOL_WARTEZEIT):
+            with AUFTRAG_LOCK:
+                if eintrag in AUFTRAEGE:  # noch nicht abgeholt: zurückziehen, damit er nicht später auftaucht
+                    AUFTRAEGE.remove(eintrag)
+                    raise ValueError("Der PC ist nicht erreichbar. Es wurde KEIN Entwurf angelegt. "
+                                     "Bitte den PC einschalten, anmelden und noch einmal versuchen.")
+        if not stand["fertig"].wait(ERGEBNIS_WARTEZEIT):
+            raise ValueError("Der PC hat den Auftrag abgeholt, aber nichts zurückgemeldet. "
+                             "Bitte im Entwürfe-Ordner nachsehen, bevor du es noch einmal versuchst.")
+        ergebnis = stand["ergebnis"]
+        if not ergebnis["ok"]:
+            raise ValueError(f"Der PC hat keinen Entwurf angelegt. {ergebnis['meldung']}")
+        return ergebnis["meldung"]
+    finally:
+        with AUFTRAG_LOCK:
+            AUFTRAG_OFFEN.pop(nonce, None)
+
+
+def auftrag_ergebnis(ts, nonce, sig, körper):
+    """Nimmt die signierte Rückmeldung des PCs an. Gibt True zurück, wenn sie zu einem offenen Auftrag passt."""
+    if not AUFTRAG_KEY or not nonce:
+        return False
+    try:
+        if abs(time.time() - float(ts)) > 120:
+            return False
+        if not hmac.compare_digest(_auftrag_signatur(ts, nonce, körper), sig or ""):
+            return False
+        daten = json.loads(körper)
+        auftrag_id, ok, meldung = str(daten["id"]), bool(daten["ok"]), str(daten["meldung"])[:2000]
+    except (TypeError, ValueError, KeyError):
+        return False
+    with AUFTRAG_LOCK:
+        stand = AUFTRAG_OFFEN.get(auftrag_id)
+        if stand is None or stand["fertig"].is_set():
+            return False
+        stand["ergebnis"] = {"ok": ok, "meldung": meldung}
+        stand["fertig"].set()
+    return True
+
+
+def auftrag_abholen(ts, nonce, sig):
+    """Gibt den nächsten Auftrag zurück oder None. Die Anfrage des PCs muss signiert und frisch sein."""
+    if not AUFTRAG_KEY:
+        return None
+    try:
+        alter = abs(time.time() - float(ts))
+    except (TypeError, ValueError):
+        return None
+    if alter > 120 or not nonce:
+        return None
+    if not hmac.compare_digest(_auftrag_signatur(ts, nonce, ""), sig or ""):
+        return None
+    with AUFTRAG_LOCK:
+        if nonce in AUFTRAG_NONCES:
+            return None
+        AUFTRAG_NONCES.add(nonce)
+        if len(AUFTRAG_NONCES) > 5000:
+            AUFTRAG_NONCES.clear()
+        if not AUFTRAEGE:
+            return None
+        eintrag = AUFTRAEGE.pop(0)
+        stand = AUFTRAG_OFFEN.get(eintrag["nonce"])
+        if stand:
+            stand["abgeholt"].set()
+        return eintrag
+
+
 class Handler(BaseHTTPRequestHandler):
     def _pfad_gültig(self):
         erwartet = f"/mcp/{TOKEN}"
@@ -858,6 +975,17 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(daten)
 
     def do_POST(self):
+        if urlparse(self.path).path.strip("/") == "auftrag/ergebnis":
+            länge = int(self.headers.get("Content-Length", 0))
+            if not 0 < länge <= 10_000:
+                self.send_response(400)
+            else:
+                körper = self.rfile.read(länge).decode("utf-8", "replace")
+                angenommen = auftrag_ergebnis(self.headers.get("X-Zeit"), self.headers.get("X-Nonce"),
+                                              self.headers.get("X-Signatur"), körper)
+                self.send_response(204 if angenommen else 404)
+            self.end_headers()
+            return
         teile = urlparse(self.path).path.strip("/").split("/")
         if not self._pfad_gültig():
             self.send_response(404)
@@ -883,7 +1011,21 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(daten)
 
     def do_GET(self):
-        teile = urlparse(self.path).path.strip("/").split("/")
+        pfad = urlparse(self.path).path.strip("/")
+        if pfad == "auftrag/naechster":
+            auftrag = auftrag_abholen(self.headers.get("X-Zeit"), self.headers.get("X-Nonce"),
+                                      self.headers.get("X-Signatur"))
+            if auftrag is None:
+                self.send_response(204)
+                self.end_headers()
+                return
+            daten = json.dumps(auftrag).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(daten)))
+            self.end_headers()
+            self.wfile.write(daten)
+            return
         self.send_response(404)
         self.end_headers()
 
